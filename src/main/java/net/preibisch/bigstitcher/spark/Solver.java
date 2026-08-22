@@ -447,6 +447,18 @@ public class Solver extends AbstractRegistration
 		final ArrayList< Pair< Pair< ViewId, ViewId >, PairwiseResult< ? > > > pairs = new ArrayList<>();
 		final HashSet< ViewId > connectedViews = new HashSet<>();
 
+		// resolve the registration models once, sequentially; updateModel() rebuilds a shared
+		// AffineTransform3D that getModel() returns by reference, so resolving them inside the
+		// parallel loop below races for every view that is part of more than one pair
+		final HashMap< ViewId, AffineTransform3D > viewModels = new HashMap<>();
+
+		for ( final ViewId viewId : viewIdsGlobal )
+		{
+			final ViewRegistration vr = dataGlobal.getViewRegistrations().getViewRegistration( viewId );
+			vr.updateModel();
+			viewModels.put( viewId, vr.getModel().copy() );
+		}
+
 		final ForkJoinPool pool = new ForkJoinPool( Math.max( 32, Runtime.getRuntime().availableProcessors() ) );
 
 		try
@@ -494,12 +506,8 @@ public class Solver extends AbstractRegistration
 						return;
 					}
 
-				final ViewRegistration vRegA = dataGlobal.getViewRegistrations().getViewRegistration( vA );
-				final ViewRegistration vRegB = dataGlobal.getViewRegistrations().getViewRegistration( vB );
-
-				vRegA.updateModel(); vRegB.updateModel();
-				final AffineTransform3D mA = vRegA.getModel();
-				final AffineTransform3D mB = vRegB.getModel();
+				final AffineTransform3D mA = viewModels.get( vA );
+				final AffineTransform3D mB = viewModels.get( vB );
 
 				// iterate over all pairs of labels
 				for ( final String labelA : labelMap.get( vA ).keySet() )
