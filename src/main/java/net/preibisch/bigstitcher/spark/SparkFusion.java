@@ -926,9 +926,11 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 							// img is 3d, make it 5d
 							// the same information is returned no matter which index is queried in C and T
 							//image = Views.addDimension( Views.addDimension( img ) );
+							// the extent in C & T must be 1: N5Utils.saveBlock writes one chunk per unit of the extent,
+							// starting at gridOffset, so an extent of cIndex+1 wrote channel c's blocks at channel indices c..2c
 							image = Views.interval(
 									Views.addDimension( Views.addDimension( img ) ),
-									new FinalInterval( new long[] { gridBlock[1][0], gridBlock[1][1], gridBlock[1][2], cIndex+1, tIndex+1 } ) ); // blocksize is used here
+									new FinalInterval( new long[] { gridBlock[1][0], gridBlock[1][1], gridBlock[1][2], 1, 1 } ) ); // blocksize is used here
 						}
 						else
 						{
