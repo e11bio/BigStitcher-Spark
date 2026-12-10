@@ -50,6 +50,7 @@ import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.janelia.saalfeldlab.n5.Compression;
 import org.janelia.saalfeldlab.n5.DataType;
+import org.janelia.saalfeldlab.n5.DatasetAttributes;
 import org.janelia.saalfeldlab.n5.GzipCompression;
 import org.janelia.saalfeldlab.n5.N5FSWriter;
 import org.janelia.saalfeldlab.n5.N5Reader;
@@ -318,7 +319,8 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 			System.out.println( "Exception: " + e);
 			System.out.println( "Error, container '" + outPathURI + "' does not exist/could not be loaded. If you are using ZARR2, you need specify it "
 					+ "since the default for .zarr is ZARR v3. If it doesn't exist, you need create an output container with create-fusion-container.");
-			return null;
+			// not 'return null': picocli maps a null return to exit code 0, so a caller would record a fusion with no render as a success
+			System.exit( 1 );
 		}
 
 		final N5Writer driverVolumeWriter = N5Util.createN5Writer( outPathURI, storageType );
@@ -329,7 +331,7 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 		{
 			System.out.println( "Could not load 'Bigstitcher-Spark/FusionFormat' from metadata of specified output '" + outPathURI + "'.");
 			System.out.println( "Note: this metadata is created by ./create-fusion-container in the previous step." );
-			return null;
+			System.exit( 1 );
 		}
 
 		final boolean bdv = fusionFormat.toLowerCase().contains( "BDV" );
@@ -341,7 +343,7 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 		if ( dataGlobal == null )
 		{
 			System.out.println( "Could not load XML from:" + xmlURI );
-			return null;
+			System.exit( 1 );
 		}
 
 		if ( fusionMethod == FusionMethod.THIN_PLATE_SPLINE )
@@ -438,6 +440,44 @@ public class SparkFusion extends AbstractInfrastructure implements Callable<Void
 				driverVolumeWriter.getAttribute( "/", "Bigstitcher-Spark/MultiResolutionInfos", MultiResolutionLevelInfo[][].class );
 
 		System.out.println( "Loaded " + mrInfos.length + " metadata object for fused " + storageType + " volume(s)" );
+
+		// The MultiResolutionInfos above come from the container's attributes, which
+		// create-container rewrites from the (new) bounding box even when it leaves the
+		// existing datasets at their old dimensions -- N5Writer.createDataset() does not
+		// resize an already-existing dataset. Trusting them then overflows the s0 write past
+		// the arrays' shape and makes the s1..sN downsample grid read past the end of the
+		// source CellImg (an opaque executor-side ArrayIndexOutOfBoundsException). Verify the
+		// stored geometry against what is actually on disk before doing any work. The check
+		// asks the dataset attributes, so it reads zarr v2, zarr v3 and N5 alike.
+		for ( final MultiResolutionLevelInfo[] mrInfoSet : mrInfos )
+		{
+			for ( final MultiResolutionLevelInfo level : mrInfoSet )
+			{
+				final DatasetAttributes onDisk = driverVolumeWriter.getDatasetAttributes( level.dataset );
+
+				if ( onDisk == null )
+				{
+					System.out.println( "Error, dataset '" + level.dataset + "' listed in the container metadata does not exist. "
+							+ "The container is incomplete; re-create it with create-fusion-container." );
+					driverVolumeWriter.close();
+					System.exit( 1 );
+				}
+
+				if ( !Arrays.equals( onDisk.getDimensions(), level.dimensions ) )
+				{
+					System.out.println( "Error, container is inconsistent: dataset '" + level.dataset + "' has dimensions "
+							+ Arrays.toString( onDisk.getDimensions() ) + " on disk, but the container metadata "
+							+ "(Bigstitcher-Spark/MultiResolutionInfos) says " + Arrays.toString( level.dimensions ) + "." );
+					System.out.println( "This happens when create-fusion-container was re-run over an existing container "
+							+ "after the bounding box changed: createDataset() does not resize existing datasets, so the "
+							+ "arrays keep the old shape while the metadata records the new one. Fusing anyway would write "
+							+ "out-of-shape data and crash while building the multi-resolution pyramid." );
+					System.out.println( "Delete the container and re-create it with create-fusion-container." );
+					driverVolumeWriter.close();
+					System.exit( 1 );
+				}
+			}
+		}
 
 		// Load sharding metadata
 		final boolean useSharding = driverVolumeWriter.getAttribute( "/", "Bigstitcher-Spark/UseSharding", boolean.class );
