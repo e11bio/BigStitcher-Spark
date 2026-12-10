@@ -585,9 +585,13 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 
 			final ExecutorService service = Threads.createFixedExecutorService( 1 );
 
+			// e11bio: the DoG sees the view extended mirror-double, and computes in {128, 128, 64} cells, as before
+			// upstream 3ddd778 (extendMirrorSingle "matches DoG.java", cells {32, 32, 16} "for testing"). Points within a
+			// kernel's reach of a view's faces depend on the extension; the platform move keeps production's points, and
+			// the change to upstream's edges is measured as its own step (e11bio prepipe pp-i51n4.1).
 			@SuppressWarnings("unchecked")
 			final ArrayList< InterestPoint > ips = DoGImgLib2.computeDoG(
-					(RandomAccessible)Views.extendMirrorSingle( inputImage ), // the entire image, extended to infinity (must match DoG.java)
+					(RandomAccessible)Views.extendMirrorDouble( inputImage ), // the entire image, extended to infinity
 					null, // mask
 					processInterval,
 					dog.sigma,
@@ -597,7 +601,7 @@ public class SparkInterestPointDetection extends AbstractSelectableViews impleme
 					dog.findMax,
 					dog.minIntensity,
 					dog.maxIntensity,
-					new int[] {32, 32, 16}, // smaller blocks for testing
+					new int[] {128, 128, 64},
 					service,
 					dog.cuda,
 					dog.deviceCUDA,
