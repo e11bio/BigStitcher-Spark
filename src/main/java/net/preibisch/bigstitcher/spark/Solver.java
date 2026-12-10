@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -775,6 +776,16 @@ public class Solver extends AbstractRegistration
 		}
 
 		pool.shutdown();
+
+		// The tasks finish in whatever order the pool ran them, and that order decides which
+		// point matches each tile accumulates first - and so the order its model fit sums
+		// them in, down to the last bits. Put the pairs in a canonical order so a run is
+		// reproducible.
+		pairs.sort(
+				Comparator.comparing( ( Pair< Pair< ViewId, ViewId >, PairwiseResult< ? > > p ) -> p.getA().getA() )
+						.thenComparing( p -> p.getA().getB() )
+						.thenComparing( p -> p.getB().getLabelA() )
+						.thenComparing( p -> p.getB().getLabelB() ) );
 
 		final int missing = viewIdsGlobal.size() - connectedViews.size();
 
