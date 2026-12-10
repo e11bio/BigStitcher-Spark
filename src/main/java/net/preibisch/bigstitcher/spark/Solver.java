@@ -158,8 +158,11 @@ public class Solver extends AbstractRegistration
 	@Option(names = { "--relativeThreshold" }, description = "relative error threshold for iterative solvers, how many times worse than the average error a link needs to be (default: 3.5)")
 	protected double relativeThreshold = 3.5;
 
-	@Option(names = { "--absoluteThreshold" }, description = "absoluted error threshold for iterative solver to drop a link in pixels (default: 7.0)")
+	@Option(names = { "--absoluteThreshold" }, description = "absolute error threshold for iterative solvers, in pixels: while the AVERAGE error exceeds it the solver keeps dropping links regardless of --relativeThreshold (default: 7.0)")
 	protected double absoluteThreshold = 7.0;
+
+	@Option(names = { "--minMaxError" }, description = "absolute floor in pixels on the bar a link must clear to be dropped by iterative solvers. Links are dropped only while the worst error exceeds BOTH --relativeThreshold x average AND this value, so raising it stops the removal loop on a configuration that is already good enough in absolute terms -- the guard against pruning a well-aligned graph to pieces because its average is excellent (default: 0.75)")
+	protected double minMaxError = SimpleIterativeConvergenceStrategy.defaultMinMaxError;
 
 	@Option(names = { "--maxError" }, description = "max error for the solve (default: 5.0)")
 	protected Double maxError = 5.0;
@@ -346,7 +349,7 @@ public class Solver extends AbstractRegistration
 							(Model)(Object)model,
 							globalOptParameters.preAlign,
 							pmc,
-							new SimpleIterativeConvergenceStrategy( Double.MAX_VALUE, maxIterations, maxPlateauwidth, globalOptParameters.relativeThreshold, globalOptParameters.absoluteThreshold ),
+							new SimpleIterativeConvergenceStrategy( Double.MAX_VALUE, maxIterations, maxPlateauwidth, globalOptParameters.relativeThreshold, globalOptParameters.absoluteThreshold, minMaxError ),
 							new MaxErrorLinkRemoval(),
 							removedInconsistentPairs,
 							fixedViewIds,
@@ -362,7 +365,7 @@ public class Solver extends AbstractRegistration
 					(Model & Affine3D)(Object)model,
 					globalOptParameters.preAlign,
 					pmc,
-					new SimpleIterativeConvergenceStrategy( Double.MAX_VALUE, maxIterations, maxPlateauwidth, globalOptParameters.relativeThreshold, globalOptParameters.absoluteThreshold ), // if it's simple, both will be Double.MAX
+					new SimpleIterativeConvergenceStrategy( Double.MAX_VALUE, maxIterations, maxPlateauwidth, globalOptParameters.relativeThreshold, globalOptParameters.absoluteThreshold, minMaxError ), // if it's simple, both will be Double.MAX (and the floor is then inert)
 					new MaxErrorLinkRemoval(),
 					removedInconsistentPairs,
 					new MetaDataWeakLinkFactory(
