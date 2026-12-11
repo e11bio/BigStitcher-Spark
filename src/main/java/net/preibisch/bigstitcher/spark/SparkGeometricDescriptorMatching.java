@@ -25,6 +25,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -662,7 +663,7 @@ public class SparkGeometricDescriptorMatching extends AbstractRegistration
 	 *
 	 * @param <T> a result: the pair's point matches, their consensus-set ids and the pair itself
 	 * @param collected the results as Spark's collect returns them, one list per partition
-	 * @return every result, in the order they are appended
+	 * @return every result, in the canonical pair order (view A, view B, label A, label B)
 	 */
 	public static < T extends Tuple3< ?, ?, MatchingTask< ViewId > > > List< T > inPairOrder( final List< ? extends List< T > > collected )
 	{
@@ -670,6 +671,16 @@ public class SparkGeometricDescriptorMatching extends AbstractRegistration
 
 		for ( final List< T > partition : collected )
 			all.addAll( partition );
+
+		// The collect returns the results in an order set by how the pairs were dealt out to Spark's partitions,
+		// which follows the session's cores, and a shuffle reads its inputs as they arrive. Put them in the canonical
+		// pair order the Solver also uses, so each view's correspondences, and its idMap, are written in one order
+		// whatever the partitioning. Within a pair, the matcher's own order is kept.
+		all.sort(
+				Comparator.comparing( ( T t ) -> t._3().vA )
+						.thenComparing( t -> t._3().vB )
+						.thenComparing( t -> t._3().labelA )
+						.thenComparing( t -> t._3().labelB ) );
 
 		return all;
 	}
