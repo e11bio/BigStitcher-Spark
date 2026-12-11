@@ -618,21 +618,20 @@ public class SparkGeometricDescriptorMatching extends AbstractRegistration
 		else
 			System.out.println( "Adding corresponding interest points (be sure to use --clearCorrespondences if you run multiple times, you are not using it right now) ...");
 
-		for ( final ArrayList<Tuple3<ArrayList<PointMatchGeneric<InterestPoint>>, ArrayList<Integer>, MatchingTask<ViewId>>> tupleList : results )
-			for ( final Tuple3<ArrayList<PointMatchGeneric<InterestPoint>>, ArrayList<Integer>, MatchingTask<ViewId>> tuple : tupleList )
-			{
-				final ViewId vA = tuple._3().vA;
-				final ViewId vB = tuple._3().vB;
+		for ( final Tuple3<ArrayList<PointMatchGeneric<InterestPoint>>, ArrayList<Integer>, MatchingTask<ViewId>> tuple : inPairOrder( results ) )
+		{
+			final ViewId vA = tuple._3().vA;
+			final ViewId vB = tuple._3().vB;
 
-				final String labelA = tuple._3().labelA;
-				final String labelB = tuple._3().labelB;
+			final String labelA = tuple._3().labelA;
+			final String labelB = tuple._3().labelB;
 
-				final InterestPoints listA = dataGlobal.getViewInterestPoints().getViewInterestPoints().get( vA ).getInterestPointList( labelA );
-				final InterestPoints listB = dataGlobal.getViewInterestPoints().getViewInterestPoints().get( vB ).getInterestPointList( labelB );
+			final InterestPoints listA = dataGlobal.getViewInterestPoints().getViewInterestPoints().get( vA ).getInterestPointList( labelA );
+			final InterestPoints listB = dataGlobal.getViewInterestPoints().getViewInterestPoints().get( vB ).getInterestPointList( labelB );
 
-				// tuple._2() carries the consensus-set IDs parallel to the correspondences (null = single-consensus)
-				MatcherPairwiseTools.addCorrespondences( tuple._1(), tuple._2(), vA, vB, labelA, labelB, listA, listB );
-			}
+			// tuple._2() carries the consensus-set IDs parallel to the correspondences (null = single-consensus)
+			MatcherPairwiseTools.addCorrespondences( tuple._1(), tuple._2(), vA, vB, labelA, labelB, listA, listB );
+		}
 
 		if (!dryRun)
 		{
@@ -654,6 +653,25 @@ public class SparkGeometricDescriptorMatching extends AbstractRegistration
 		System.out.println( "Done.");
 
 		return null;
+	}
+
+	/**
+	 * The collected results, one per pair of views and labels, in the order their correspondences are appended to
+	 * each view's list. That is the order each view's correspondences are written in, and the order its idMap
+	 * numbers the view's partners in.
+	 *
+	 * @param <T> a result: the pair's point matches, their consensus-set ids and the pair itself
+	 * @param collected the results as Spark's collect returns them, one list per partition
+	 * @return every result, in the order they are appended
+	 */
+	public static < T extends Tuple3< ?, ?, MatchingTask< ViewId > > > List< T > inPairOrder( final List< ? extends List< T > > collected )
+	{
+		final ArrayList< T > all = new ArrayList<>();
+
+		for ( final List< T > partition : collected )
+			all.addAll( partition );
+
+		return all;
 	}
 
 	/**
