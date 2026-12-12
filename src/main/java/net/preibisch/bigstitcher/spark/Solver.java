@@ -350,7 +350,7 @@ public class Solver extends AbstractRegistration
 							(Model)(Object)model,
 							globalOptParameters.preAlign,
 							pmc,
-							new SimpleIterativeConvergenceStrategy( Double.MAX_VALUE, maxIterations, maxPlateauwidth, globalOptParameters.relativeThreshold, globalOptParameters.absoluteThreshold, minMaxError ),
+							iterativeConvergenceStrategy( globalOptParameters ),
 							new MaxErrorLinkRemoval(),
 							removedInconsistentPairs,
 							fixedViewIds,
@@ -366,7 +366,7 @@ public class Solver extends AbstractRegistration
 					(Model & Affine3D)(Object)model,
 					globalOptParameters.preAlign,
 					pmc,
-					new SimpleIterativeConvergenceStrategy( Double.MAX_VALUE, maxIterations, maxPlateauwidth, globalOptParameters.relativeThreshold, globalOptParameters.absoluteThreshold, minMaxError ), // if it's simple, both will be Double.MAX (and the floor is then inert)
+					iterativeConvergenceStrategy( globalOptParameters ), // if it's simple, both will be Double.MAX (and the floor is then inert)
 					new MaxErrorLinkRemoval(),
 					removedInconsistentPairs,
 					new MetaDataWeakLinkFactory(
@@ -503,6 +503,30 @@ public class Solver extends AbstractRegistration
 	 * @return a creator over the remaining stitching results (plus the unconnected selected views), or
 	 *         {@code null} if no link remains
 	 */
+	/**
+	 * The convergence strategy of the iterative methods (ONE_ROUND_ITERATIVE and both TWO_ROUND methods), with this
+	 * run's --minMaxError as its link-removal floor (96adea7).
+	 */
+	SimpleIterativeConvergenceStrategy iterativeConvergenceStrategy( final GlobalOptimizationParameters globalOptParameters )
+	{
+		return new SimpleIterativeConvergenceStrategy( Double.MAX_VALUE, maxIterations, maxPlateauwidth,
+				globalOptParameters.relativeThreshold, globalOptParameters.absoluteThreshold, minMaxError );
+	}
+
+	/**
+	 * Puts the interest-point pairs in a canonical order: by view A, view B, label A, then label B (b2da21d). The
+	 * tasks that compute them finish in whatever order the pool ran them, and that order decides which point matches
+	 * each tile accumulates first - and so the order its model fit sums them in, down to the last bits.
+	 */
+	public static void inCanonicalPairOrder( final List< Pair< Pair< ViewId, ViewId >, PairwiseResult< ? > > > pairs )
+	{
+		pairs.sort(
+				Comparator.comparing( ( Pair< Pair< ViewId, ViewId >, PairwiseResult< ? > > p ) -> p.getA().getA() )
+						.thenComparing( p -> p.getA().getB() )
+						.thenComparing( p -> p.getB().getLabelA() )
+						.thenComparing( p -> p.getB().getLabelB() ) );
+	}
+
 	public static PointMatchCreator setupPointMatchesStitching(
 			final SpimData2 dataGlobal,
 			final ArrayList< ViewId > viewIdsGlobal,
@@ -781,11 +805,7 @@ public class Solver extends AbstractRegistration
 		// point matches each tile accumulates first - and so the order its model fit sums
 		// them in, down to the last bits. Put the pairs in a canonical order so a run is
 		// reproducible.
-		pairs.sort(
-				Comparator.comparing( ( Pair< Pair< ViewId, ViewId >, PairwiseResult< ? > > p ) -> p.getA().getA() )
-						.thenComparing( p -> p.getA().getB() )
-						.thenComparing( p -> p.getB().getLabelA() )
-						.thenComparing( p -> p.getB().getLabelB() ) );
+		inCanonicalPairOrder( pairs );
 
 		final int missing = viewIdsGlobal.size() - connectedViews.size();
 
