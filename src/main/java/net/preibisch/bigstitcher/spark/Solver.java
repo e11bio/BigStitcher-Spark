@@ -510,7 +510,7 @@ public class Solver extends AbstractRegistration
 	SimpleIterativeConvergenceStrategy iterativeConvergenceStrategy( final GlobalOptimizationParameters globalOptParameters )
 	{
 		return new SimpleIterativeConvergenceStrategy( Double.MAX_VALUE, maxIterations, maxPlateauwidth,
-				globalOptParameters.relativeThreshold, globalOptParameters.absoluteThreshold, minMaxError );
+				globalOptParameters.relativeThreshold, globalOptParameters.absoluteThreshold, SimpleIterativeConvergenceStrategy.defaultMinMaxError );
 	}
 
 	/**
