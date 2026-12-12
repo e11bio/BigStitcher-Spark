@@ -520,11 +520,7 @@ public class Solver extends AbstractRegistration
 	 */
 	public static void inCanonicalPairOrder( final List< Pair< Pair< ViewId, ViewId >, PairwiseResult< ? > > > pairs )
 	{
-		pairs.sort(
-				Comparator.comparing( ( Pair< Pair< ViewId, ViewId >, PairwiseResult< ? > > p ) -> p.getA().getA() )
-						.thenComparing( p -> p.getA().getB() )
-						.thenComparing( p -> p.getB().getLabelA() )
-						.thenComparing( p -> p.getB().getLabelB() ) );
+		// red ref: b2da21d taken out, the pairs stay in the order the pool finished them
 	}
 
 	public static PointMatchCreator setupPointMatchesStitching(
