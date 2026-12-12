@@ -10,7 +10,7 @@
 
     <groupId>net.preibisch</groupId>
     <artifactId>BigStitcher-Spark</artifactId>
-    <version>0.1.6-e11.4</version>
+    <version>0.1.6-e11.5</version>
 
     <name>BigStitcher Spark</name>
     <description>Spark-based parallel BigStitcher project.</description>
@@ -114,7 +114,7 @@
 		<bigdataviewer-core.version>10.6.12</bigdataviewer-core.version>
 		<bigdataviewer-n5.version>1.0.3</bigdataviewer-n5.version>
 
-		<multiview-reconstruction.version>9.1.4-e11.2</multiview-reconstruction.version>
+		<multiview-reconstruction.version>9.1.4-e11.3</multiview-reconstruction.version>
 		<BigStitcher.version>3.1.0</BigStitcher.version>
 
 		<!-- N5 stable versions aligned with multiview-reconstruction 9.0.0-SNAPSHOT -->
@@ -128,7 +128,7 @@
 		<n5-zstandard.version>2.0.0</n5-zstandard.version>
 		<n5-blosc.version>2.0.0</n5-blosc.version>
 
-		<mpicbg.mpicbg.version>1.6.7-e11.1</mpicbg.mpicbg.version>
+		<mpicbg.mpicbg.version>1.6.7-e11.2</mpicbg.mpicbg.version>
 
     </properties>
 
