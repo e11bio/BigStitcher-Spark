@@ -112,6 +112,10 @@ public class CreateFusionContainer extends AbstractBasic implements Callable<Voi
 	@Option(names = {"-cl", "--compressionLevel" }, description = "compression level, if supported by the codec (default: gzip 1, Zstandard 3, xz 6)")
 	private Integer compressionLevel = null;
 
+	@Option(names = { "--zstdChecksum" }, description = "store zstd's own checksum of the decompressed data in every chunk of the fused levels (4 bytes each), "
+			+ "so that a reader that decodes a whole chunk refuses a damaged one instead of returning wrong values; only for -s ZARR with -c Zstandard (default: false)")
+	private boolean zstdChecksum = false;
+
 	@Option(names = {"-ch", "--numChannels" }, description = "number of fused channels in the output container (default: as many as in the XML)")
 	private Integer numChannels = null;
 
@@ -316,7 +320,7 @@ public class CreateFusionContainer extends AbstractBasic implements Callable<Voi
 		}
 
 		// compression and data type
-		final Compression compression = N5Util.getCompression( this.compression, this.compressionLevel );
+		final Compression compression = containerCompression();
 
 		System.out.println( "Compression: " + this.compression );
 		System.out.println( "Compression level: " + ( compressionLevel == null ? "default" : compressionLevel ) );
@@ -681,6 +685,16 @@ public class CreateFusionContainer extends AbstractBasic implements Callable<Voi
 			return value;
 
 		return BigDecimal.valueOf( value ).round( new MathContext( CALIBRATION_SIGNIFICANT_DIGITS, RoundingMode.HALF_UP ) ).doubleValue();
+	}
+
+	/**
+	 * The compression every level of the container is created with, and so every chunk written into it later.
+	 *
+	 * @return the codec asked for at the level asked for
+	 */
+	Compression containerCompression()
+	{
+		return N5Util.getCompression( this.compression, this.compressionLevel );
 	}
 
 	public static void main(final String... args)
