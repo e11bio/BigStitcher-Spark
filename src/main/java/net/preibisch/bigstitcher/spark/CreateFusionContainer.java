@@ -21,6 +21,7 @@ import org.janelia.saalfeldlab.n5.N5Writer;
 import org.janelia.saalfeldlab.n5.hdf5.N5HDF5Writer;
 import org.janelia.saalfeldlab.n5.universe.StorageFormat;
 import org.janelia.saalfeldlab.n5.universe.metadata.ome.ngff.OmeNgffMetadata;
+import org.janelia.scicomp.n5.zstandard.ZstandardCompression;
 
 import bdv.util.MipmapTransforms;
 import mpicbg.spim.data.registration.ViewRegistration;
@@ -324,6 +325,7 @@ public class CreateFusionContainer extends AbstractBasic implements Callable<Voi
 
 		System.out.println( "Compression: " + this.compression );
 		System.out.println( "Compression level: " + ( compressionLevel == null ? "default" : compressionLevel ) );
+		System.out.println( "Zstd checksum in every chunk: " + this.zstdChecksum );
 
 		final DataType dt;
 		Double minIntensity, maxIntensity;
@@ -688,13 +690,24 @@ public class CreateFusionContainer extends AbstractBasic implements Callable<Voi
 	}
 
 	/**
-	 * The compression every level of the container is created with, and so every chunk written into it later.
+	 * The compression every level of the container is created with, and so every chunk affine fusion writes into them: its
+	 * writers compress as the stored level says.
 	 *
-	 * @return the codec asked for at the level asked for
+	 * @return the codec asked for at the level asked for, with zstd's own checksum if {@code --zstdChecksum} is set
+	 * @throws IllegalArgumentException if {@code --zstdChecksum} is set for a container or a codec that cannot carry it
 	 */
 	Compression containerCompression()
 	{
-		return N5Util.getCompression( this.compression, this.compressionLevel );
+		if ( this.zstdChecksum && ( this.storageType != StorageFormat.ZARR || this.compression != Compressions.Zstandard ) )
+			throw new IllegalArgumentException( "--zstdChecksum needs -s ZARR (OME-ZARR v3) and -c Zstandard, not -s "
+					+ this.storageType + " and -c " + this.compression );
+
+		final Compression codec = N5Util.getCompression( this.compression, this.compressionLevel );
+
+		if ( this.zstdChecksum )
+			( ( ZstandardCompression ) codec ).setUseChecksums( true );
+
+		return codec;
 	}
 
 	public static void main(final String... args)
