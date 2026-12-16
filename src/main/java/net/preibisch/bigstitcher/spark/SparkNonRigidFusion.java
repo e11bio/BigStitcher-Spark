@@ -24,10 +24,18 @@ package net.preibisch.bigstitcher.spark;
 import java.io.IOException;
 import java.io.Serializable;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -45,6 +53,7 @@ import org.janelia.saalfeldlab.n5.imglib2.N5Utils;
 import org.janelia.saalfeldlab.n5.universe.StorageFormat;
 import org.janelia.scicomp.n5.zstandard.ZstandardCompression;
 
+import mpicbg.models.AffineModel3D;
 import mpicbg.spim.data.SpimDataException;
 import mpicbg.spim.data.registration.ViewTransformAffine;
 import mpicbg.spim.data.sequence.ViewId;
@@ -63,6 +72,7 @@ import net.imglib2.type.numeric.integer.UnsignedShortType;
 import net.imglib2.type.numeric.real.FloatType;
 import net.imglib2.util.Intervals;
 import net.imglib2.util.Util;
+import net.imglib2.util.ValuePair;
 import net.imglib2.view.Views;
 import net.preibisch.bigstitcher.spark.SparkFusion.DataTypeFusion;
 import net.preibisch.bigstitcher.spark.abstractcmdline.AbstractSelectableViews;
@@ -79,6 +89,8 @@ import net.preibisch.mvrecon.fiji.spimdata.boundingbox.BoundingBox;
 import net.preibisch.mvrecon.process.downsampling.lazy.LazyHalfPixelDownsample2x;
 import net.preibisch.mvrecon.process.export.ExportN5Api;
 import net.preibisch.mvrecon.process.fusion.transformed.nonrigid.NonRigidTools;
+import net.preibisch.mvrecon.process.fusion.transformed.nonrigid.SimpleReferenceIP;
+import net.preibisch.mvrecon.process.fusion.transformed.nonrigid.grid.ModelGrid;
 import net.preibisch.mvrecon.process.interestpointregistration.TransformationTools;
 import net.preibisch.mvrecon.process.n5api.N5ApiTools;
 import net.preibisch.mvrecon.process.n5api.SpimData2Tools;
@@ -162,6 +174,26 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 
 	@Option(names = { "--anisotropyFactor" }, description = "define the anisotropy factor if preserveAnisotropy is set to true (default: compute from data)")
 	private double anisotropyFactor = Double.NaN;
+
+	// e11bio pp-c2jqc: limiting the warps to a band of views, and measuring them
+
+	@Option(names = { "-fv", "--fixedViews" }, description = "views held still (e11bio): each is fused with its affine model, and every group of corresponding interest points it takes part in is warped onto it, e.g. -fv '0,12' -fv '0,13' (timepoint id, view setup id; default: none)")
+	private String[] fixedViewStrings = null;
+
+	@Option(names = { "--gridDonors" }, description = "CSV file of views warped with another view's grid instead of one of their own (e11bio), a line each: timepoint id, view setup id, donor timepoint id, donor view setup id. A donor gives its interest points and is not fused itself, e.g. an underlay whose crops are fused (default: none)")
+	private String gridDonorsPath = null;
+
+	@Option(names = { "--controlPointDistance" }, description = "distance between the control points of each view's non-rigid grid, in output pixels, one value or one per dimension, e.g. 8 or 8,8,8; one that divides the shard size lines up the grids of neighbouring shards (default: 10)")
+	private String controlPointDistanceString = "10";
+
+	@Option(names = { "--alpha" }, description = "alpha of the moving least squares that gives each control point its model: the larger, the faster a point's weight falls with its distance (default: 1.0)")
+	private double alpha = 1.0;
+
+	@Option(names = { "-oe", "--overlapExpansion" }, description = "pixels by which each view's affine bounding box is grown when choosing the views a block fuses; it must be at least the farthest a warp moves a view's content, or that content is cut off at block edges (default: 50)")
+	private int overlapExpansion = 50;
+
+	@Option(names = { "--referencePointsOut" }, description = "CSV file to write every reference point of the non-rigid model to (e11bio): its view, its local position, where its affine model puts it, its target, and where the warp puts it, in the output's world coordinates, so the joins can be measured through the warps (default: none)")
+	private String referencePointsOut = null;
 
 	URI n5PathURI = null, xmlOutURI = null;
 
@@ -353,6 +385,22 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 		// plain copies: viewIdsGlobal holds ViewDescriptions, which cannot be serialized by Spark
 		final ArrayList< ViewId > viewIds = Spark.toViewIds( viewIdsGlobal );
 
+		// e11bio pp-c2jqc: views held still, grid donors, the grids' spacing and alpha, and the views' expansion
+		final HashSet< ViewId > fixedViews = parseViewIds( fixedViewStrings );
+		final HashMap< ViewId, ViewId > gridDonors = gridDonorsPath == null ? new HashMap<>() : readGridDonors( gridDonorsPath );
+		checkNonRigidViews( viewIds, fixedViews, gridDonors );
+		final HashSet< ViewId > donors = new HashSet<>( gridDonors.values() );
+		final long[] controlPointDistance = parseControlPointDistance( controlPointDistanceString );
+		if ( !( alpha > 0 ) || Double.isInfinite( alpha ) )
+			throw new IllegalArgumentException( "--alpha must be a positive number, got " + alpha );
+		if ( overlapExpansion < 0 )
+			throw new IllegalArgumentException( "--overlapExpansion must not be negative, got " + overlapExpansion );
+		final double alphaFinal = alpha;
+		final int overlapExpansionFinal = overlapExpansion;
+		System.out.println( "non-rigid: " + fixedViews.size() + " view(s) held still, " + gridDonors.size() + " taking another view's grid from "
+				+ donors.size() + " donor(s), control points every " + Arrays.toString( controlPointDistance ) + " px, alpha " + alphaFinal
+				+ ", views grown by " + overlapExpansionFinal + " px" );
+
 		// capture anisotropy state for Spark lambdas
 		final boolean preserveAnisotropy = this.preserveAnisotropy;
 		final double anisotropyFactorFinal = this.anisotropyFactor;
@@ -517,9 +565,12 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 						Intervals.translate( Intervals.translate( new FinalInterval( shardBlock[ 1 ] ), shardBlock[ 0 ] ), min );
 				for ( final ViewId viewId : viewIdsGlobal )
 				{
+					if ( donors.contains( viewId ) )
+						continue; // a grid donor is not fused (pp-c2jqc)
+
 					dataGlobal.getViewRegistrations().getViewRegistration( viewId ).updateModel();
 					final Interval vb = Intervals.expand(
-							ViewUtil.getTransformedBoundingBox( dataGlobal, viewId, dataGlobal.getViewRegistrations().getViewRegistration( viewId ).getModel() ), 50 );
+							ViewUtil.getTransformedBoundingBox( dataGlobal, viewId, dataGlobal.getViewRegistrations().getViewRegistration( viewId ).getModel() ), overlapExpansionFinal );
 					if ( ViewUtil.overlaps( shardInterval, vb ) )
 					{
 						shardsToWrite.add( shardBlock );
@@ -586,7 +637,8 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 						// model + view selection over the whole shard; zero-min source spanning the shard
 						final RandomAccessibleInterval< FloatType > shardSource =
 								fuseNonRigidBlock( dataLocal, viewIds, min, shardStart, shardDims,
-										labels, preserveAnisotropy, anisotropyFactorFinal, true );
+										labels, preserveAnisotropy, anisotropyFactorFinal, true,
+										fixedViews, gridDonors, controlPointDistance, alphaFinal, overlapExpansionFinal );
 
 						// no view overlaps this shard at all -> emit nothing (shard stays background)
 						if ( shardSource == null )
@@ -746,7 +798,8 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 
 								final RandomAccessibleInterval< FloatType > source =
 										fuseNonRigidBlock( dataLocal, viewIds, min, gridBlock[ 0 ], gridBlock[ 1 ],
-												labels, preserveAnisotropy, anisotropyFactorFinal, false );
+												labels, preserveAnisotropy, anisotropyFactorFinal, false,
+												fixedViews, gridDonors, controlPointDistance, alphaFinal, overlapExpansionFinal );
 
 								// nothing to save...
 								if ( source == null )
@@ -946,6 +999,23 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 			}
 		}
 
+		if ( referencePointsOut != null )
+		{
+			final List< String > rows = sc.parallelize( grid, Math.min( Spark.maxPartitions, grid.size() ) ).flatMap( gridBlock ->
+			{
+				final SpimData2 dataLocal = Spark.getSparkJobSpimData2( xmlURI );
+				return referencePointRows(
+						dataLocal, viewIds, min, gridBlock[ 0 ], gridBlock[ 1 ], labels, preserveAnisotropy, anisotropyFactorFinal,
+						fixedViews, gridDonors, controlPointDistance, alphaFinal, overlapExpansionFinal ).iterator();
+			} ).collect();
+
+			final ArrayList< String > lines = new ArrayList<>();
+			lines.add( REFERENCE_POINTS_HEADER );
+			lines.addAll( rows );
+			Files.write( Paths.get( referencePointsOut ), lines, StandardCharsets.UTF_8 );
+			System.out.println( "wrote " + rows.size() + " reference points to " + referencePointsOut );
+		}
+
 		sc.close();
 
 		// close main writer (is shared over Spark-threads if it's HDF5, thus just closing it here)
@@ -1101,7 +1171,7 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 	 * @param virtualGrid if true, use a cached (lazy) control-point grid so only the queried region
 	 *                    is computed; if false, the full grid over the interval is materialized.
 	 */
-	private static RandomAccessibleInterval< FloatType > fuseNonRigidBlock(
+	static RandomAccessibleInterval< FloatType > fuseNonRigidBlock(
 			final SpimData2 dataLocal,
 			final List< ViewId > viewIds,
 			final long[] min,
@@ -1110,85 +1180,24 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 			final ArrayList< String > labels,
 			final boolean preserveAnisotropy,
 			final double anisotropyFactorFinal,
-			final boolean virtualGrid )
+			final boolean virtualGrid,
+			final Set< ViewId > fixedViews,
+			final Map< ViewId, ViewId > gridDonors,
+			final long[] controlPointDistance,
+			final double alpha,
+			final int overlapExpansion )
 	{
-		// inject z-scale into every view registration so the non-rigid fusion
-		// works in isotropic output space (same effect as adjustAllTransforms
-		// in the affine fusion path)
-		if ( preserveAnisotropy )
-		{
-			final AffineTransform3D zScale = new AffineTransform3D();
-			zScale.set( 1,0,0,0, 0,1,0,0, 0,0,1.0/anisotropyFactorFinal,0 );
-			final ViewTransformAffine anisotropyTransform =
-					new ViewTransformAffine( "anisotropy_correction", zScale );
-			for ( final ViewId viewId : viewIds )
-				dataLocal.getViewRegistrations()
-						.getViewRegistration( viewId )
-						.getTransformList().add( anisotropyTransform );
-			// updateModel() is called per-view in the overlap-detection loops below;
-			// the z-scale is in the list so every recomposition includes it
-		}
+		injectAnisotropy( dataLocal, viewIds, preserveAnisotropy, anisotropyFactorFinal );
 
-		// be smarter, test which ViewIds are actually needed for the block we want to fuse
-		final Interval fusedBlock =
-				Intervals.translate(
-						Intervals.translate(
-								new FinalInterval( blockSize ), // blocksize
-								blockOffset ), // block offset
-						min ); // min of the randomaccessbileinterval
-
-		// recover views to process
-		final List< ViewId > viewsToFuse = new ArrayList<>(); // fuse
-		final List< ViewId > allViews = new ArrayList<>();
-
-		for ( final ViewId viewId : viewIds )
-		{
-			// expand by 50 to be conservative for non-rigid overlaps
-			dataLocal.getViewRegistrations().getViewRegistration( viewId ).updateModel();
-			final Interval boundingBox = ViewUtil.getTransformedBoundingBox( dataLocal, viewId, dataLocal.getViewRegistrations().getViewRegistration( viewId ).getModel() );
-			final Interval bounds = Intervals.expand( boundingBox, 50 );
-			// TODO: estimate the "50" from the distance of corresponding, transformed interest points
-
-			if ( ViewUtil.overlaps( fusedBlock, bounds ) )
-				viewsToFuse.add( viewId );
-
-			allViews.add( viewId );
-		}
+		final Interval fusedBlock = blockInterval( min, blockOffset, blockSize );
+		final ValuePair< List< ViewId >, List< ViewId > > views =
+				selectViews( dataLocal, viewIds, fusedBlock, new HashSet<>( gridDonors.values() ), overlapExpansion );
 
 		// nothing to save...
-		if ( viewsToFuse.size() == 0 )
+		if ( views.getA().size() == 0 )
 			return null;
 
-		// test with which views the viewsToFuse overlap
-		// TODO: use the actual interest point correspondences maybe (i.e. change in mvr)
-		final List< ViewId > viewsToUse = new ArrayList<>(); // used to compute the non-rigid transform
-
-		for ( final ViewId viewId : allViews )
-		{
-			dataLocal.getViewRegistrations().getViewRegistration( viewId ).updateModel();
-			final Interval boundingBoxView = ViewUtil.getTransformedBoundingBox( dataLocal, viewId, dataLocal.getViewRegistrations().getViewRegistration( viewId ).getModel() );
-			final Interval boundsView = Intervals.expand( boundingBoxView, 25 );
-
-			for ( final ViewId fusedId : viewsToFuse )
-			{
-				dataLocal.getViewRegistrations().getViewRegistration( fusedId ).updateModel();
-				final Interval boundingBoxFused = ViewUtil.getTransformedBoundingBox( dataLocal, fusedId, dataLocal.getViewRegistrations().getViewRegistration( fusedId ).getModel() );
-				final Interval boundsFused = Intervals.expand( boundingBoxFused, 25 );
-
-				if ( ViewUtil.overlaps( boundsView, boundsFused ))
-				{
-					viewsToUse.add( viewId );
-					break;
-				}
-			}
-		}
-
-		final double ds = 1.0;
-		final int cpd = Math.max( 1, (int)Math.round( 10 / ds ) );
-
 		final int interpolation = 1;
-		final long[] controlPointDistance = new long[] { cpd, cpd, cpd };
-		final double alpha = 1.0;
 
 		final FusionType fusionType = FusionType.AVG_BLEND;
 		final boolean displayDistances = false;
@@ -1198,8 +1207,8 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 		final RandomAccessibleInterval< FloatType > source =
 				NonRigidTools.fuseVirtualInterpolatedNonRigid(
 						dataLocal,
-						viewsToFuse,
-						viewsToUse,
+						views.getA(),
+						views.getB(),
 						labels,
 						fusionType,
 						displayDistances,
@@ -1209,11 +1218,325 @@ public class SparkNonRigidFusion extends AbstractSelectableViews implements Call
 						interpolation,
 						fusedBlock,
 						null,
+						fixedViews,
+						gridDonors,
 						service );
 
 		service.shutdown();
 
 		return source;
+	}
+
+	/**
+	 * Inject the z-scale into every view registration so the non-rigid fusion works in isotropic output space (same
+	 * effect as adjustAllTransforms in the affine fusion path). updateModel() is called per view where the views are
+	 * chosen; the z-scale is in the list so every recomposition includes it.
+	 */
+	static void injectAnisotropy(
+			final SpimData2 dataLocal,
+			final List< ViewId > viewIds,
+			final boolean preserveAnisotropy,
+			final double anisotropyFactorFinal )
+	{
+		if ( !preserveAnisotropy )
+			return;
+
+		final AffineTransform3D zScale = new AffineTransform3D();
+		zScale.set( 1,0,0,0, 0,1,0,0, 0,0,1.0/anisotropyFactorFinal,0 );
+		final ViewTransformAffine anisotropyTransform =
+				new ViewTransformAffine( "anisotropy_correction", zScale );
+		for ( final ViewId viewId : viewIds )
+			dataLocal.getViewRegistrations()
+					.getViewRegistration( viewId )
+					.getTransformList().add( anisotropyTransform );
+	}
+
+	/** A block of the output in the dataset's space: its offset in the output, shifted by the output's min. */
+	static Interval blockInterval( final long[] min, final long[] blockOffset, final long[] blockSize )
+	{
+		return Intervals.translate(
+				Intervals.translate(
+						new FinalInterval( blockSize ), // blocksize
+						blockOffset ), // block offset
+				min ); // min of the randomaccessbileinterval
+	}
+
+	/**
+	 * The views a block fuses and the views it uses for corresponding points (e11bio pp-c2jqc): it fuses each view
+	 * whose affine bounding box, grown by {@code overlapExpansion}, overlaps it, except grid donors, which only give
+	 * their points; it uses each view, donors included, whose bounding box grown by 25 overlaps one so grown of a view
+	 * it fuses.
+	 */
+	static ValuePair< List< ViewId >, List< ViewId > > selectViews(
+			final SpimData2 dataLocal,
+			final List< ViewId > viewIds,
+			final Interval fusedBlock,
+			final Set< ViewId > donors,
+			final int overlapExpansion )
+	{
+		// recover views to process
+		final List< ViewId > viewsToFuse = new ArrayList<>(); // fuse
+		final List< ViewId > allViews = new ArrayList<>();
+
+		for ( final ViewId viewId : viewIds )
+		{
+			// grown to be conservative for non-rigid overlaps
+			dataLocal.getViewRegistrations().getViewRegistration( viewId ).updateModel();
+			final Interval boundingBox = ViewUtil.getTransformedBoundingBox( dataLocal, viewId, dataLocal.getViewRegistrations().getViewRegistration( viewId ).getModel() );
+			final Interval bounds = Intervals.expand( boundingBox, overlapExpansion );
+
+			if ( !donors.contains( viewId ) && ViewUtil.overlaps( fusedBlock, bounds ) )
+				viewsToFuse.add( viewId );
+
+			allViews.add( viewId );
+		}
+
+		// test with which views the viewsToFuse overlap
+		// TODO: use the actual interest point correspondences maybe (i.e. change in mvr)
+		final List< ViewId > viewsToUse = new ArrayList<>(); // used to compute the non-rigid transform
+
+		if ( viewsToFuse.size() > 0 )
+		{
+			for ( final ViewId viewId : allViews )
+			{
+				dataLocal.getViewRegistrations().getViewRegistration( viewId ).updateModel();
+				final Interval boundingBoxView = ViewUtil.getTransformedBoundingBox( dataLocal, viewId, dataLocal.getViewRegistrations().getViewRegistration( viewId ).getModel() );
+				final Interval boundsView = Intervals.expand( boundingBoxView, 25 );
+
+				for ( final ViewId fusedId : viewsToFuse )
+				{
+					dataLocal.getViewRegistrations().getViewRegistration( fusedId ).updateModel();
+					final Interval boundingBoxFused = ViewUtil.getTransformedBoundingBox( dataLocal, fusedId, dataLocal.getViewRegistrations().getViewRegistration( fusedId ).getModel() );
+					final Interval boundsFused = Intervals.expand( boundingBoxFused, 25 );
+
+					if ( ViewUtil.overlaps( boundsView, boundsFused ))
+					{
+						viewsToUse.add( viewId );
+						break;
+					}
+				}
+			}
+		}
+
+		return new ValuePair<>( viewsToFuse, viewsToUse );
+	}
+
+	/** The columns of {@code --referencePointsOut}. */
+	static final String REFERENCE_POINTS_HEADER =
+			"timepoint,view_setup,fixed,warped_by,local_x,local_y,local_z,affine_x,affine_y,affine_z,target_x,target_y,target_z,warped_x,warped_y,warped_z";
+
+	/**
+	 * The reference points of a block's non-rigid model whose targets lie in the block, one CSV row each (e11bio
+	 * pp-c2jqc): the view, whether it is held still, what warps it ("affine", "own_grid", "grid_of_<donor setup>", or
+	 * "unconverged" where no world position was found), the point's local position, where its affine model puts it,
+	 * its target, and where the warp puts it. Positions are in the output's world coordinates (the bounding box's, with
+	 * the z-scale if --preserveAnisotropy). The model is made as the block's fusion makes it, except that every donor
+	 * among the views used gets its grid, so its points are placed as its crops are.
+	 */
+	static List< String > referencePointRows(
+			final SpimData2 dataLocal,
+			final List< ViewId > viewIds,
+			final long[] min,
+			final long[] blockOffset,
+			final long[] blockSize,
+			final ArrayList< String > labels,
+			final boolean preserveAnisotropy,
+			final double anisotropyFactorFinal,
+			final Set< ViewId > fixedViews,
+			final Map< ViewId, ViewId > gridDonors,
+			final long[] controlPointDistance,
+			final double alpha,
+			final int overlapExpansion )
+	{
+		injectAnisotropy( dataLocal, viewIds, preserveAnisotropy, anisotropyFactorFinal );
+
+		final Interval block = blockInterval( min, blockOffset, blockSize );
+		final Set< ViewId > donors = new HashSet<>( gridDonors.values() );
+		final ValuePair< List< ViewId >, List< ViewId > > views = selectViews( dataLocal, viewIds, block, donors, overlapExpansion );
+
+		if ( views.getA().size() == 0 )
+			return Collections.emptyList();
+
+		final ArrayList< ViewId > modelViews = new ArrayList<>( views.getA() );
+		for ( final ViewId viewId : views.getB() )
+			if ( donors.contains( viewId ) && !modelViews.contains( viewId ) )
+				modelViews.add( viewId );
+
+		final ExecutorService service = new SequentialExecutorService();
+		final NonRigidTools.NonRigidModel model = NonRigidTools.computeNonRigidModel(
+				dataLocal, modelViews, views.getB(), labels, controlPointDistance, alpha, true, block, fixedViews, gridDonors, service );
+		service.shutdown();
+
+		final ArrayList< String > rows = new ArrayList<>();
+
+		if ( model.referencePoints == null )
+			return rows;
+
+		for ( final Map.Entry< ViewId, ArrayList< SimpleReferenceIP > > entry : model.referencePoints.entrySet() )
+		{
+			final ViewId viewId = entry.getKey();
+			final boolean fixed = fixedViews.contains( viewId );
+			final ModelGrid grid = fixed ? null : model.gridOf( viewId );
+			final ViewId donor = model.gridDonors.get( viewId );
+			final AffineModel3D gridToView = grid != null && donor != null ? NonRigidTools.gridToInput( viewId, donor, model.registrations, null ) : null;
+
+			for ( final SimpleReferenceIP ip : entry.getValue() )
+			{
+				final double[] target = ip.getTargetW();
+
+				if ( !contains( block, target ) )
+					continue;
+
+				final double[] warped;
+				final String warpedBy;
+
+				if ( grid == null )
+				{
+					warped = ip.getW();
+					warpedBy = "affine";
+				}
+				else
+				{
+					final double[] x = NonRigidTools.warpedWorldPosition( grid, gridToView, ip.getL(), target, 100, 1e-4 );
+					warped = x != null ? x : new double[] { Double.NaN, Double.NaN, Double.NaN };
+					warpedBy = x == null ? "unconverged" : donor != null ? "grid_of_" + donor.getViewSetupId() : "own_grid";
+				}
+
+				final double[] l = ip.getL(), w = ip.getW();
+				rows.add( String.format( Locale.ROOT, "%d,%d,%d,%s,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f",
+						viewId.getTimePointId(), viewId.getViewSetupId(), fixed ? 1 : 0, warpedBy,
+						l[ 0 ], l[ 1 ], l[ 2 ], w[ 0 ], w[ 1 ], w[ 2 ], target[ 0 ], target[ 1 ], target[ 2 ], warped[ 0 ], warped[ 1 ], warped[ 2 ] ) );
+			}
+		}
+
+		return rows;
+	}
+
+	/** Whether a real position lies in an integer interval: min <= p < max + 1 in every dimension. */
+	static boolean contains( final Interval interval, final double[] p )
+	{
+		for ( int d = 0; d < p.length; ++d )
+			if ( !( p[ d ] >= interval.min( d ) && p[ d ] < interval.max( d ) + 1 ) )
+				return false;
+		return true;
+	}
+
+	/** Views given as "timepoint id,view setup id" (e11bio pp-c2jqc); none for null. */
+	static HashSet< ViewId > parseViewIds( final String[] strings )
+	{
+		final HashSet< ViewId > views = new HashSet<>();
+
+		if ( strings == null )
+			return views;
+
+		for ( final String string : strings )
+			views.add( parseViewId( string ) );
+
+		return views;
+	}
+
+	static ViewId parseViewId( final String string )
+	{
+		final String[] parts = string.trim().split( "\\s*,\\s*" );
+
+		if ( parts.length != 2 )
+			throw new IllegalArgumentException( "a view is 'timepoint id,view setup id', got '" + string + "'" );
+
+		try
+		{
+			return new ViewId( Integer.parseInt( parts[ 0 ] ), Integer.parseInt( parts[ 1 ] ) );
+		}
+		catch ( final NumberFormatException e )
+		{
+			throw new IllegalArgumentException( "a view is 'timepoint id,view setup id', got '" + string + "'" );
+		}
+	}
+
+	/**
+	 * The grid donors in a CSV file (e11bio pp-c2jqc): a line each, "timepoint id,view setup id,donor timepoint
+	 * id,donor view setup id"; blank lines, lines starting with '#' and a first line that is not numbers are skipped.
+	 * A view named twice is refused.
+	 */
+	static HashMap< ViewId, ViewId > readGridDonors( final String path ) throws IOException
+	{
+		final HashMap< ViewId, ViewId > donors = new HashMap<>();
+		final List< String > lines = Files.readAllLines( Paths.get( path ), StandardCharsets.UTF_8 );
+
+		for ( int i = 0; i < lines.size(); ++i )
+		{
+			final String line = lines.get( i ).trim();
+
+			if ( line.isEmpty() || line.startsWith( "#" ) )
+				continue;
+
+			final String[] parts = line.split( "\\s*,\\s*" );
+
+			if ( i == 0 && parts.length > 0 && !parts[ 0 ].matches( "-?\\d+" ) )
+				continue; // a header
+
+			if ( parts.length != 4 )
+				throw new IllegalArgumentException( path + " line " + ( i + 1 ) + ": a grid donor is 'timepoint,setup,donor timepoint,donor setup', got '" + line + "'" );
+
+			final ViewId view = parseViewId( parts[ 0 ] + "," + parts[ 1 ] );
+			final ViewId donor = parseViewId( parts[ 2 ] + "," + parts[ 3 ] );
+
+			if ( donors.put( view, donor ) != null )
+				throw new IllegalArgumentException( path + " line " + ( i + 1 ) + ": " + view + " is given a donor twice" );
+		}
+
+		return donors;
+	}
+
+	/**
+	 * Refuse views held still or grid donors the fusion cannot honour (e11bio pp-c2jqc): any not among the selected
+	 * views, a view that is its own donor, and a donor that takes another view's grid itself.
+	 */
+	static void checkNonRigidViews( final List< ViewId > selected, final Set< ViewId > fixedViews, final Map< ViewId, ViewId > gridDonors )
+	{
+		final HashSet< ViewId > views = new HashSet<>( selected );
+
+		for ( final ViewId viewId : fixedViews )
+			if ( !views.contains( viewId ) )
+				throw new IllegalArgumentException( "the view held still " + viewId + " is not among the selected views" );
+
+		for ( final Map.Entry< ViewId, ViewId > entry : gridDonors.entrySet() )
+		{
+			if ( !views.contains( entry.getKey() ) )
+				throw new IllegalArgumentException( "the view " + entry.getKey() + " given a grid donor is not among the selected views" );
+			if ( !views.contains( entry.getValue() ) )
+				throw new IllegalArgumentException( "the grid donor " + entry.getValue() + " is not among the selected views: it must be, for its interest points" );
+			if ( entry.getKey().equals( entry.getValue() ) )
+				throw new IllegalArgumentException( "the view " + entry.getKey() + " is given itself as its grid donor" );
+			if ( gridDonors.containsKey( entry.getValue() ) )
+				throw new IllegalArgumentException( "the grid donor " + entry.getValue() + " takes another view's grid itself" );
+		}
+	}
+
+	/** The control-point distance: one positive number for every dimension, or three, e.g. "8" or "8,8,4". */
+	static long[] parseControlPointDistance( final String string )
+	{
+		final String[] parts = string.trim().split( "\\s*,\\s*" );
+
+		if ( parts.length != 1 && parts.length != 3 )
+			throw new IllegalArgumentException( "--controlPointDistance is one number or three, got '" + string + "'" );
+
+		final long[] distance = new long[ 3 ];
+
+		try
+		{
+			for ( int d = 0; d < 3; ++d )
+				distance[ d ] = Long.parseLong( parts[ parts.length == 1 ? 0 : d ] );
+		}
+		catch ( final NumberFormatException e )
+		{
+			throw new IllegalArgumentException( "--controlPointDistance is one number or three, got '" + string + "'" );
+		}
+
+		for ( final long value : distance )
+			if ( value < 1 )
+				throw new IllegalArgumentException( "--controlPointDistance must be at least 1, got '" + string + "'" );
+
+		return distance;
 	}
 
 	public static void main(final String... args) {
